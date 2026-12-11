@@ -215,8 +215,22 @@ async function releaseDaily(db, code, amount) {
 }
 
 /* ------------------------------ Africa's Talking ------------------------------ */
+// Plain-language help for Africa's Talking failure codes (shown to the school in the app).
+function failHint(status) {
+  const s = String(status || "");
+  if (/InsufficientBalance/i.test(s)) return "The Africa's Talking account is out of money - top it up at account.africastalking.com.";
+  if (/InvalidPhoneNumber/i.test(s)) return "The phone number is not valid - check it and save it again.";
+  if (/Blacklist|DoNotDisturb|DND/i.test(s)) return "This number has blocked bulk/promotional SMS (DND) with its network, so it can't receive these messages.";
+  if (/InvalidSenderId/i.test(s)) return "The sender name (AT_SENDER_ID) is not approved for this network - remove it in Vercel or get it approved by Africa's Talking.";
+  if (/authentication|Unauthori[sz]ed|HTTP 401/i.test(s)) return "The Africa's Talking username or API key in Vercel is wrong.";
+  if (/Suspended/i.test(s)) return "The Africa's Talking account is suspended - contact Africa's Talking.";
+  if (/RiskHold|CouldNotRoute|AbsentSubscriber|DeliveryFailure/i.test(s)) return "The network could not deliver it (phone off or out of reach) - try again later.";
+  if (/No response|time limit/i.test(s)) return "Africa's Talking did not answer - try again in a few minutes.";
+  return "";
+}
 async function sendGroup(numbers, message) {
   const results = {};
+  let fallback = "No response from carrier";
   try {
     const params = { username: AT_USERNAME, to: numbers.join(","), message };
     if (AT_SENDER_ID && AT_USERNAME !== "sandbox") params.from = AT_SENDER_ID;
@@ -236,11 +250,12 @@ async function sendGroup(numbers, message) {
     try { data = JSON.parse(text); } catch (e) { /* non-JSON error page */ }
     if (!r.ok && !(data.SMSMessageData)) console.error("Africa's Talking HTTP", r.status, text.slice(0, 200));
     const recips = (data.SMSMessageData && data.SMSMessageData.Recipients) || [];
+    if (!recips.length) fallback = (data.SMSMessageData && data.SMSMessageData.Message) || (!r.ok ? "Africa's Talking error HTTP " + r.status + ": " + text.slice(0, 120) : fallback);
     recips.forEach((x) => { results[normalizePhone(x.number)] = { ok: x.status === "Success", status: x.status }; });
   } catch (e) {
     console.error("sendGroup error", e && e.message);
   }
-  numbers.forEach((n) => { if (!results[n]) results[n] = { ok: false, status: "No response from carrier" }; });
+  numbers.forEach((n) => { if (!results[n]) results[n] = { ok: false, status: fallback }; });
   return results;
 }
 
@@ -254,24 +269,27 @@ async function sendAll(recipients) {
   });
   const deadline = Date.now() + TIME_BUDGET_MS;
   let sent = 0, failed = 0, creditsUsed = 0, notAttempted = 0;
-  const failedNumbers = [];
+  const failedNumbers = [], reasons = {};
+  const why = (st, k) => { reasons[st] = (reasons[st] || 0) + k; };
   let next = 0;
   async function worker() {
     while (next < tasks.length) {
       const t = tasks[next++];
       if (Date.now() > deadline) {
-        notAttempted += t.numbers.length; failed += t.numbers.length; failedNumbers.push(...t.numbers);
+        notAttempted += t.numbers.length; failed += t.numbers.length; failedNumbers.push(...t.numbers); why("Not attempted (time limit)", t.numbers.length);
         continue;
       }
       const segs = segments(t.message);
       const results = await sendGroup(t.numbers, t.message);
       t.numbers.forEach((n) => {
-        if (results[n].ok) { sent++; creditsUsed += segs; } else { failed++; failedNumbers.push(n); }
+        if (results[n].ok) { sent++; creditsUsed += segs; } else { failed++; failedNumbers.push(n); why(results[n].status || "Unknown", 1); }
       });
     }
   }
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, tasks.length) }, worker));
-  return { sent, failed, failedNumbers, creditsUsed, notAttempted };
+  const failReasons = Object.keys(reasons).map((status) => ({ status, count: reasons[status], hint: failHint(status) }));
+  if (failReasons.length) console.warn("SMS failures", JSON.stringify(failReasons));
+  return { sent, failed, failedNumbers, creditsUsed, notAttempted, failReasons };
 }
 
 /* ------------------------------ handler ------------------------------ */
