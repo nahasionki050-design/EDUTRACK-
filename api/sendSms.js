@@ -451,10 +451,20 @@ module.exports = async (req, res) => {
     if (!pinCheck.ok) return fail(res, pinCheck.status, pinCheck.error);
 
     if (STRICT_RECIPIENTS) {
-      const allowedPhones = new Set(asArray(studentsSnap.val()).map((s) => s && normalizePhone(s.parentPhone)).filter(Boolean));
+      // A school may text its learners' parents AND its own staff (School Admin -> Message Staff).
+      const allowedPhones = new Set();
+      const addPhone = (p) => { const n = p && normalizePhone(p); if (n) allowedPhones.add(n); };
+      asArray(studentsSnap.val()).forEach((s) => { if (s) { addPhone(s.parentPhone); addPhone(s.parentPhone2); } });
+      if (recipients.some((r) => !allowedPhones.has(r.phone))) {
+        const STAFF_LISTS = ["teachers", "sadmins", "dos", "finance", "otherStaff"];
+        const snaps = await Promise.all([db.ref(base + "/staffPhones").once("value"),
+          ...STAFF_LISTS.map((k) => db.ref(base + "/" + k).once("value"))]);
+        Object.values(snaps[0].val() || {}).forEach(addPhone);              // numbers typed in "Staff phone numbers"
+        snaps.slice(1).forEach((sn) => asArray(sn.val()).forEach((x) => { if (x && !x.disabled) addPhone(x.phone); }));
+      }
       const unknown = new Set(recipients.filter((r) => !allowedPhones.has(r.phone)).map((r) => r.phone));
       if (unknown.size)
-        return fail(res, 400, `${unknown.size} number(s) don't match learner records saved in the cloud yet. Wait a moment for sync to finish, then try again.`);
+        return fail(res, 400, `${unknown.size} number(s) don't match any parent or staff number saved in the cloud yet. Wait a moment for sync to finish, then try again.`);
     }
 
     const needed = recipients.reduce((n, r) => n + segments(r.message), 0);
